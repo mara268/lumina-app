@@ -1,19 +1,16 @@
-import 'dart:async';
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
-import 'package:mqtt_client/mqtt_client.dart';
 
+import '../modbus/mapa_maquete.dart';
 import '../services/casa_service.dart';
-import '../services/mqtt_cliente_web.dart' if (dart.library.io) '../services/mqtt_cliente_io.dart'
-    as mqtt_plataforma;
+import '../services/simulador_service.dart';
 
-/// Simulador da maquete: finge ser o ESP32.
+/// Simulador da maquete: este aparelho finge ser o ESP32.
 ///
-/// Abra em outro celular ou em outra aba do navegador. Ele entra no mesmo
-/// canal MQTT da maquete, avisa que está "ligado", recebe os comandos do jogo
-/// e mostra o portão, a janela e a cortina mudando, do mesmo jeito que a
-/// maquete de verdade faria. Serve para testar tudo sem o hardware.
+/// Ele liga um servidor ModBus TCP com o mesmo mapa de registradores da
+/// maquete, recebe as escritas nos coils, "move" o portão, a janela e a
+/// cortina e mostra cada mensagem chegando. Dá para conectar o jogo:
+///   * neste mesmo aparelho (botão "Conectar o jogo a este simulador"); ou
+///   * em outro celular no mesmo Wi-Fi, usando o IP e a porta mostrados.
 class SimuladorMaqueteScreen extends StatefulWidget {
   const SimuladorMaqueteScreen({super.key});
 
@@ -22,164 +19,130 @@ class SimuladorMaqueteScreen extends StatefulWidget {
 }
 
 class _SimuladorMaqueteScreenState extends State<SimuladorMaqueteScreen> {
+  final _simulador = SimuladorService.instance;
   final _casa = CasaService.instance;
-  MqttClient? _cliente;
-  StreamSubscription<List<MqttReceivedMessage<MqttMessage>>>? _assinatura;
-
-  bool _conectando = true;
-  String? _erro;
-
-  // estado igual ao do ESP32
-  String _portao = 'Fechada';
-  String _janela = 'Fechada';
-  String _cortina = 'Fechada';
-  String _auto = 'Ativado';
-
-  final List<String> _historico = [];
-
-  TopicosMaquete get _topicos => _casa.topicos;
+  bool _conectandoJogo = false;
 
   @override
   void initState() {
     super.initState();
-    _ligar();
+    if (_simulador.disponivel) _simulador.ligar();
   }
 
-  @override
-  void dispose() {
-    _desligar();
-    super.dispose();
+  Future<void> _conectarJogoAqui() async {
+    setState(() => _conectandoJogo = true);
+    _casa
+      ..ip = '127.0.0.1'
+      ..porta = _simulador.porta;
+    await _casa.testar();
+    if (mounted) setState(() => _conectandoJogo = false);
   }
 
-  Future<void> _ligar() async {
-    final id = 'simulador-${DateTime.now().millisecondsSinceEpoch}';
-    final cliente = mqtt_plataforma.criarClienteMqtt(_casa.servidor.trim(), _casa.porta, id);
-    cliente
-      ..logging(on: false)
-      ..keepAlivePeriod = 30
-      ..setProtocolV311()
-      // "testamento": se o simulador fechar, o servidor avisa que a maquete desligou
-      ..connectionMessage = MqttConnectMessage()
-          .withClientIdentifier(id)
-          .withWillTopic(_topicos.online)
-          .withWillMessage('0')
-          .withWillQos(MqttQos.atLeastOnce)
-          .withWillRetain()
-          .startClean();
-
-    try {
-      final usuario = _casa.usuarioMqtt.trim().isEmpty ? null : _casa.usuarioMqtt.trim();
-      final senha = _casa.senhaMqtt.isEmpty ? null : _casa.senhaMqtt;
-      await cliente.connect(usuario, senha).timeout(const Duration(seconds: 10));
-    } catch (_) {
-      cliente.disconnect();
-    }
-
-    if (!mounted) return;
-    if (cliente.connectionStatus?.state != MqttConnectionState.connected) {
-      setState(() {
-        _conectando = false;
-        _erro = 'Não consegui entrar no servidor MQTT. Confira a internet e os dados do servidor.';
-      });
-      return;
-    }
-
-    _cliente = cliente;
-    cliente.subscribe(_topicos.comando, MqttQos.atLeastOnce);
-    _assinatura = cliente.updates?.listen(_aoReceber);
-    _publicar(_topicos.online, '1');
-    _publicarEstado();
-    setState(() {
-      _conectando = false;
-      _historico.insert(0, 'Simulador ligado no canal ${_topicos.comando}');
-    });
+  Future<void> _desligar() async {
+    if (_casa.conectada && _casa.ip == '127.0.0.1') _casa.desconectar();
+    await _simulador.desligar();
+    if (mounted) Navigator.of(context).pop();
   }
 
-  void _desligar() {
-    _assinatura?.cancel();
-    final cliente = _cliente;
-    _cliente = null;
-    if (cliente != null) {
-      _publicar(_topicos.online, '0', cliente: cliente);
-      cliente.disconnect();
-    }
-  }
-
-  void _publicar(String topico, String texto, {MqttClient? cliente}) {
-    final alvo = cliente ?? _cliente;
-    if (alvo == null) return;
-    final conteudo = MqttClientPayloadBuilder()..addString(texto);
-    alvo.publishMessage(topico, MqttQos.atLeastOnce, conteudo.payload!, retain: true);
-  }
-
-  void _publicarEstado() {
-    _publicar(
-      _topicos.estado,
-      jsonEncode({'portao': _portao, 'janela': _janela, 'cortina': _cortina, 'auto': _auto}),
-    );
-  }
-
-  void _aoReceber(List<MqttReceivedMessage<MqttMessage>> mensagens) {
-    for (final mensagem in mensagens) {
-      if (mensagem.topic != _topicos.comando) continue;
-      final publicada = mensagem.payload as MqttPublishMessage;
-      final texto = MqttPublishPayload.bytesToStringAsString(publicada.payload.message).trim();
-      final acao = AcaoCasa.porComando(texto);
-      if (!mounted) return;
-      setState(() {
-        switch (acao) {
-          case AcaoCasa.abrirPortao:
-            _portao = 'Aberta';
-          case AcaoCasa.fecharPortao:
-            _portao = 'Fechada';
-          case AcaoCasa.abrirJanela:
-            _janela = 'Aberta';
-          case AcaoCasa.fecharJanela:
-            _janela = 'Fechada';
-          case AcaoCasa.abrirCortina:
-            _cortina = 'Aberta';
-          case AcaoCasa.fecharCortina:
-            _cortina = 'Fechada';
-          case AcaoCasa.ativarAutomatico:
-            _auto = 'Ativado';
-          case AcaoCasa.desativarAutomatico:
-            _auto = 'Desativado';
-          case null:
-            break;
-        }
-        final hora = TimeOfDay.now().format(context);
-        _historico.insert(0, acao == null ? '$hora  comando desconhecido: "$texto"' : '$hora  $texto');
-      });
-      if (acao != null) _publicarEstado();
-    }
-  }
-
-  Widget _dispositivo(String nome, String estado, IconData aberto, IconData fechado) {
-    final estaAberto = estado == 'Aberta';
+  Widget _dispositivo(String nome, bool aberto, IconData iconeAberto, IconData iconeFechado, int coil) {
     return Expanded(
       child: Card(
         elevation: 2,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
         child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 6),
+          padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
           child: Column(
             children: [
               AnimatedSwitcher(
                 duration: const Duration(milliseconds: 400),
                 child: Icon(
-                  estaAberto ? aberto : fechado,
-                  key: ValueKey(estado),
-                  size: 46,
-                  color: estaAberto ? const Color(0xFFE65100) : const Color(0xFF546E7A),
+                  aberto ? iconeAberto : iconeFechado,
+                  key: ValueKey(aberto),
+                  size: 44,
+                  color: aberto ? const Color(0xFFE65100) : const Color(0xFF546E7A),
                 ),
               ),
               const SizedBox(height: 6),
               Text(nome, style: const TextStyle(fontWeight: FontWeight.bold)),
-              Text(estado, style: TextStyle(color: Colors.grey.shade700)),
+              Text(aberto ? 'Aberta' : 'Fechada', style: TextStyle(color: Colors.grey.shade700)),
+              Text('coil $coil = ${aberto ? 1 : 0}',
+                  style: TextStyle(fontSize: 11, color: Colors.grey.shade600, fontFamily: 'monospace')),
             ],
           ),
         ),
       ),
+    );
+  }
+
+  Widget _conteudo() {
+    final s = _simulador;
+    final m = s.maquete;
+    if (!s.disponivel) {
+      return const Text(
+        'No navegador, o simulador não pode ficar dentro do jogo. No notebook, rode a ponte '
+        'com o simulador ligado:\n\n  dart run tool/ponte.dart simulador\n\n'
+        'e abra o jogo pelo endereço que ela mostrar.',
+        style: TextStyle(height: 1.4),
+      );
+    }
+    if (s.erro != null) return Text(s.erro!, style: const TextStyle(color: Color(0xFFE53935)));
+    if (!s.ligado) return const Center(child: CircularProgressIndicator());
+
+    final jogoAqui = _casa.conectada && _casa.ip == '127.0.0.1';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          'Este aparelho está fingindo ser a maquete: um servidor ModBus TCP na porta ${s.porta}.\n'
+          'Em outro celular no mesmo Wi-Fi, conecte o jogo ao IP '
+          '${s.enderecos.isEmpty ? '(sem Wi-Fi)' : s.enderecos.join(' ou ')}, porta ${s.porta}.',
+          style: const TextStyle(height: 1.4),
+        ),
+        const SizedBox(height: 8),
+        if (jogoAqui)
+          const Text('O jogo deste aparelho está conectado ao simulador. Volte e jogue as fases!',
+              style: TextStyle(color: Color(0xFF00897B), fontWeight: FontWeight.w600))
+        else
+          OutlinedButton.icon(
+            onPressed: _conectandoJogo ? null : _conectarJogoAqui,
+            icon: const Icon(Icons.link),
+            label: const Text('CONECTAR O JOGO DESTE APARELHO AO SIMULADOR'),
+          ),
+        const SizedBox(height: 4),
+        Text('Clientes ModBus conectados: ${s.clientes}${m.emMovimento ? '  ·  motor em movimento...' : ''}',
+            style: TextStyle(fontSize: 12, color: Colors.grey.shade700)),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            _dispositivo('Portão', m.coils[CoilMaquete.portao], Icons.directions_car, Icons.garage, CoilMaquete.portao),
+            _dispositivo('Janela', m.coils[CoilMaquete.janela], Icons.air, Icons.window, CoilMaquete.janela),
+            _dispositivo(
+                'Cortina', m.coils[CoilMaquete.cortina], Icons.curtains, Icons.curtains_closed, CoilMaquete.cortina),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Text(
+          'Cortina automática: ${m.coils[CoilMaquete.automatico] ? 'Ativada' : 'Desativada'}'
+          '  (coil ${CoilMaquete.automatico})',
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontWeight: FontWeight.w600),
+        ),
+        Row(
+          children: [
+            const Icon(Icons.wb_sunny_outlined, size: 18),
+            Expanded(
+              child: Slider(
+                value: m.luz.toDouble(),
+                max: 4095,
+                onChanged: (v) => m.mudarLuz(v.round()),
+              ),
+            ),
+            Text('luz ${m.luz}', style: const TextStyle(fontFamily: 'monospace', fontSize: 12)),
+          ],
+        ),
+        const Text('Mensagens ModBus recebidas', style: TextStyle(fontWeight: FontWeight.bold)),
+        const SizedBox(height: 6),
+      ],
     );
   }
 
@@ -191,65 +154,46 @@ class _SimuladorMaqueteScreenState extends State<SimuladorMaqueteScreen> {
         backgroundColor: Colors.white,
         foregroundColor: Colors.black87,
         elevation: 0.5,
+        actions: [
+          if (_simulador.disponivel)
+            TextButton(onPressed: _desligar, child: const Text('DESLIGAR')),
+        ],
       ),
       body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (_conectando)
-                const Center(child: Padding(padding: EdgeInsets.all(24), child: CircularProgressIndicator()))
-              else if (_erro != null)
-                Text(_erro!, style: const TextStyle(color: Color(0xFFE53935)))
-              else ...[
-                Text(
-                  'Este aparelho está fingindo ser a maquete "${_casa.codigoMaquete}". '
-                  'Agora, em outro celular ou outra aba, conecte o jogo com o mesmo código e jogue as fases.',
-                  style: const TextStyle(height: 1.4),
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    _dispositivo('Portão', _portao, Icons.directions_car, Icons.garage),
-                    _dispositivo('Janela', _janela, Icons.air, Icons.window),
-                    _dispositivo('Cortina', _cortina, Icons.curtains, Icons.curtains_closed),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'Cortina automática: $_auto',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 16),
-                const Text('Comandos recebidos', style: TextStyle(fontWeight: FontWeight.bold)),
-                const SizedBox(height: 6),
-                Expanded(
-                  child: Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF1E1E1E),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: ListView(
-                      children: [
-                        for (final linha in _historico)
-                          Text(
-                            linha,
-                            style: const TextStyle(
-                              color: Colors.greenAccent,
-                              fontFamily: 'monospace',
-                              fontSize: 13,
-                              height: 1.6,
+        child: ListenableBuilder(
+          listenable: Listenable.merge([_simulador, _casa]),
+          builder: (context, _) => Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _conteudo(),
+                if (_simulador.ligado)
+                  Expanded(
+                    child: Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1E1E1E),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: ListView(
+                        children: [
+                          for (final linha in _simulador.maquete.historico)
+                            Text(
+                              linha,
+                              style: const TextStyle(
+                                color: Colors.greenAccent,
+                                fontFamily: 'monospace',
+                                fontSize: 13,
+                                height: 1.6,
+                              ),
                             ),
-                          ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
-                ),
               ],
-            ],
+            ),
           ),
         ),
       ),

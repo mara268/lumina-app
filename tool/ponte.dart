@@ -1,20 +1,29 @@
 // Ponte do Lúmina: deixa o jogo funcionar com a maquete em QUALQUER celular,
 // inclusive iPhone, pelo navegador.
 //
-// O que ela faz, rodando no notebook:
+// Uma página da web não pode abrir conexões TCP, então não fala ModBus TCP
+// sozinha. A ponte, rodando no notebook, faz a tradução:
 //   1. entrega o jogo (a pasta build/web) para os celulares da rede;
-//   2. repassa os comandos do jogo (/maquete/...) para o ESP32 da maquete.
+//   2. recebe os pedidos do jogo (/maquete/...) e os repassa ao ESP32
+//      como mensagens ModBus TCP (porta 502). É um "gateway" HTTP → ModBus.
 //
 // Como usar (num terminal, dentro da pasta do projeto):
 //   flutter build web --release
 //   dart run tool/ponte.dart
 //
-// Opcional: dart run tool/ponte.dart <ip_da_maquete> <porta>
+// Opções: dart run tool/ponte.dart <ip_da_maquete | simulador> <porta_http>
 //   (padrão: 192.168.4.1 e 8080)
+//   "simulador" liga uma maquete virtual dentro da própria ponte,
+//   para testar no navegador sem o hardware.
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
+import 'package:lumina_app/modbus/cliente_modbus_tcp.dart';
+import 'package:lumina_app/modbus/mapa_maquete.dart';
+import 'package:lumina_app/modbus/maquete_virtual.dart';
+import 'package:lumina_app/modbus/servidor_modbus_tcp.dart';
 
 const Map<String, String> _tipos = {
   'html': 'text/html; charset=utf-8',
@@ -36,7 +45,9 @@ const Map<String, String> _tipos = {
 };
 
 Future<void> main(List<String> args) async {
-  final ipMaquete = args.isNotEmpty ? args[0] : '192.168.4.1';
+  final simulador = args.isNotEmpty && args[0] == 'simulador';
+  var ipMaquete = args.isNotEmpty ? args[0] : '192.168.4.1';
+  var portaMaquete = portaModbusPadrao;
   final porta = args.length > 1 ? int.parse(args[1]) : 8080;
 
   final pasta = Directory('build/web');
@@ -46,9 +57,30 @@ Future<void> main(List<String> args) async {
     exit(1);
   }
 
+  if (simulador) {
+    // maquete virtual só para a ponte, numa porta livre do próprio notebook
+    final virtual = MaqueteVirtual();
+    final servidorModbus = ServidorModbusTcp(virtual);
+    await servidorModbus.ligar(porta: 0, endereco: InternetAddress.loopbackIPv4);
+    var mostrados = 0;
+    virtual.aoMudar = () {
+      // mostra só as linhas novas do histórico
+      final novas = virtual.historico.length - mostrados;
+      for (final linha in virtual.historico.take(novas).toList().reversed) {
+        print('simulador: $linha');
+      }
+      mostrados = virtual.historico.length;
+    };
+    ipMaquete = '127.0.0.1';
+    portaMaquete = servidorModbus.porta!;
+  }
+
+  final ponte = _PonteModbus(ipMaquete, portaMaquete);
   final servidor = await HttpServer.bind(InternetAddress.anyIPv4, porta);
   print('');
-  print('Ponte do Lúmina ligada! Maquete em $ipMaquete');
+  print(simulador
+      ? 'Ponte do Lúmina ligada com a MAQUETE SIMULADA.'
+      : 'Ponte do Lúmina ligada! Maquete (ModBus TCP) em $ipMaquete:$portaMaquete');
   print('No celular (no mesmo Wi-Fi do notebook), abra no navegador:');
   for (final interface in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
     for (final endereco in interface.addresses) {
@@ -59,23 +91,17 @@ Future<void> main(List<String> args) async {
   print('');
 
   await for (final pedido in servidor) {
-    // a maquete atende um pedido por vez; os outros esperam na fila dela
-    unawaited(_atender(pedido, pasta, ipMaquete));
+    unawaited(_atender(pedido, pasta, ponte));
   }
 }
 
-Future<void> _atender(HttpRequest pedido, Directory pasta, String ipMaquete) async {
+Future<void> _atender(HttpRequest pedido, Directory pasta, _PonteModbus ponte) async {
   final resposta = pedido.response;
   try {
     final caminho = pedido.uri.path;
-    if (caminho.startsWith('/maquete')) {
-      var rota = caminho.substring('/maquete'.length);
-      if (rota.isEmpty) rota = '/';
-      final auth = pedido.headers.value('authorization') ?? '';
-      final codigo = await _pedirAoEsp32(ipMaquete, rota, auth);
-      print('maquete $rota -> $codigo');
-      resposta.statusCode = codigo == 0 ? 502 : codigo;
+    if (caminho.startsWith('/maquete/')) {
       resposta.headers.set('Cache-Control', 'no-store');
+      await ponte.atender(pedido.method, caminho.substring('/maquete/'.length).split('/'), resposta);
       await resposta.close();
       return;
     }
@@ -103,28 +129,42 @@ Future<void> _atender(HttpRequest pedido, Directory pasta, String ipMaquete) asy
   }
 }
 
-/// Repassa o pedido ao ESP32 e devolve só o código da resposta
-/// (200 = deu certo, 401 = senha errada, 0 = maquete não respondeu).
-Future<int> _pedirAoEsp32(String ip, String rota, String auth) async {
-  Socket? socket;
-  try {
-    socket = await Socket.connect(ip, 80, timeout: const Duration(seconds: 5));
-    socket.write(
-      'GET $rota HTTP/1.1\r\n'
-      'Host: $ip\r\n'
-      '${auth.isEmpty ? '' : 'Authorization: $auth\r\n'}'
-      'Connection: close\r\n'
-      '\r\n',
-    );
-    await socket.flush();
-    final bytes = <int>[];
-    await socket.listen(bytes.addAll).asFuture<void>().timeout(const Duration(seconds: 12));
-    final inicio = latin1.decode(bytes.take(40).toList());
-    final codigo = RegExp(r'HTTP/1\.[01] (\d{3})').firstMatch(inicio);
-    return codigo == null ? 0 : int.parse(codigo.group(1)!);
-  } catch (_) {
-    return 0;
-  } finally {
-    socket?.destroy();
+/// Traduz os pedidos HTTP do jogo em mensagens ModBus TCP para o ESP32.
+///   GET  `/maquete/estado`                -> lê coils, entradas e registradores
+///   POST `/maquete/coil/<endereço>/<0|1>` -> função 05 (escrever um coil)
+/// Responde 502 quando a maquete não responde.
+class _PonteModbus {
+  final ClienteModbusTcp _cliente;
+  _PonteModbus(String ip, int porta)
+      : _cliente = ClienteModbusTcp(host: ip, porta: porta, unidade: unidadeModbusPadrao);
+
+  Future<void> atender(String metodo, List<String> partes, HttpResponse resposta) async {
+    try {
+      if (!_cliente.conectado) await _cliente.conectar();
+      if (metodo == 'GET' && partes.length == 1 && partes[0] == 'estado') {
+        final dados = {
+          'coils': [for (final c in await _cliente.lerCoils(0, CoilMaquete.quantidade)) c ? 1 : 0],
+          'entradas': [
+            for (final e in await _cliente.lerEntradasDiscretas(0, EntradaMaquete.quantidade)) e ? 1 : 0
+          ],
+          'registradores': await _cliente.lerRegistradoresEntrada(0, RegistradorMaquete.quantidade),
+        };
+        resposta.headers.contentType = ContentType.json;
+        resposta.write(jsonEncode(dados));
+      } else if (metodo == 'POST' && partes.length == 3 && partes[0] == 'coil') {
+        final endereco = int.parse(partes[1]);
+        final valor = partes[2] == '1';
+        await _cliente.escreverCoil(endereco, valor);
+        print('ModBus: coil $endereco <- ${valor ? 1 : 0}');
+      } else {
+        resposta.statusCode = 404;
+      }
+    } on FormatException {
+      resposta.statusCode = 400;
+    } catch (erro) {
+      print('maquete não respondeu: $erro');
+      await _cliente.fechar();
+      resposta.statusCode = 502;
+    }
   }
 }

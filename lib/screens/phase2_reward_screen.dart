@@ -21,7 +21,7 @@ class Phase2RewardScreen extends StatelessWidget {
           '        para quem   o quê\n'
           '        (janela)   (ação)',
       porQueFunciona:
-          'Cada parte da casa tem um endereço, como uma casa em uma rua. Quando o comando chega no endereço certo com a ação certa, o atuador (o motor da janela) obedece. É assim que o app conversa com a maquete: pela internet, ele envia a mensagem janela/abrir para o canal da maquete, e ela obedece.',
+          'Cada parte da casa tem um endereço, como uma casa em uma rua. Quando o comando chega no endereço certo com a ação certa, o atuador (o motor da janela) obedece. É assim que a maquete conversa com o app pelo protocolo ModBus: na memória do ESP32, a janela mora no endereço 1, e o app envia a mensagem "escreva 1 (abrir) no endereço 1". O ESP32 recebe, aciona o motor da janela e ela abre.',
       noDiaADia:
           'Quando você digita um endereço no navegador, está fazendo a mesma coisa: pedindo uma ação para um endereço. O controle remoto também: cada botão envia um comando, e só o aparelho certo responde.',
       iconeDiaADia: Icons.settings_remote_outlined,

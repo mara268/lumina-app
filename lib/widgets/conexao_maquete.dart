@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
+import '../config_maquete.dart';
 import '../screens/simulador_maquete_screen.dart';
 import '../services/casa_service.dart';
+import '../services/simulador_service.dart';
 
 /// Botão da tela inicial que mostra se a maquete está conectada
 /// e abre a janela de conexão.
@@ -47,30 +49,21 @@ class StatusMaquete extends StatelessWidget {
       builder: (context, _) {
         final casa = CasaService.instance;
         if (!casa.conectada) return const SizedBox.shrink();
-        final desligada = casa.modo == ModoConexao.internet && casa.maqueteOnline == false;
-        final String texto;
-        if (casa.enviando != null) {
-          texto = 'Maquete: ${casa.enviando!.descricao}...';
-        } else if (desligada) {
-          texto = 'Conectado, mas a maquete está desligada';
-        } else {
-          texto = 'Maquete conectada';
-        }
-        final cor = desligada ? const Color(0xFFE65100) : const Color(0xFF00897B);
+        final acao = casa.enviando;
+        final texto = acao != null
+            ? 'Maquete: ${acao.descricao}... (${acao.mensagemModbus})'
+            : 'Maquete conectada (ModBus TCP)';
+        const cor = Color(0xFF00897B);
         return Padding(
           padding: const EdgeInsets.only(top: 8),
           child: Row(
             children: [
-              Icon(
-                casa.enviando == null ? Icons.home_work : Icons.sync,
-                size: 16,
-                color: cor,
-              ),
+              Icon(acao == null ? Icons.home_work : Icons.sync, size: 16, color: cor),
               const SizedBox(width: 6),
               Flexible(
                 child: Text(
                   texto,
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: cor),
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: cor),
                 ),
               ),
             ],
@@ -99,23 +92,16 @@ class _DialogoMaquete extends StatefulWidget {
 class _DialogoMaqueteState extends State<_DialogoMaquete> {
   final _casa = CasaService.instance;
 
-  // internet (MQTT)
-  late final _codigo = TextEditingController(text: _casa.codigoMaquete);
-  late final _servidor = TextEditingController(text: _casa.servidor);
-  late final _usuarioMqtt = TextEditingController(text: _casa.usuarioMqtt);
-  late final _senhaMqtt = TextEditingController(text: _casa.senhaMqtt);
-
-  // Wi-Fi local
   late final _ip = TextEditingController(text: _casa.ip);
-  late final _usuario = TextEditingController(text: _casa.usuario);
-  late final _senha = TextEditingController(text: _casa.senha);
+  late final _porta = TextEditingController(text: '${_casa.porta}');
+  late final _unidade = TextEditingController(text: '${_casa.unidade}');
 
   bool _testando = false;
   bool _avancado = false;
 
   @override
   void dispose() {
-    for (final c in [_codigo, _servidor, _usuarioMqtt, _senhaMqtt, _ip, _usuario, _senha]) {
+    for (final c in [_ip, _porta, _unidade]) {
       c.dispose();
     }
     super.dispose();
@@ -123,13 +109,9 @@ class _DialogoMaqueteState extends State<_DialogoMaquete> {
 
   void _guardarCampos() {
     _casa
-      ..codigoMaquete = _codigo.text.trim()
-      ..servidor = _servidor.text.trim()
-      ..usuarioMqtt = _usuarioMqtt.text.trim()
-      ..senhaMqtt = _senhaMqtt.text
       ..ip = _ip.text.trim()
-      ..usuario = _usuario.text.trim()
-      ..senha = _senha.text;
+      ..porta = int.tryParse(_porta.text.trim()) ?? ConfigMaquete.porta
+      ..unidade = (int.tryParse(_unidade.text.trim()) ?? ConfigMaquete.unidade).clamp(0, 255);
   }
 
   Future<void> _conectar() async {
@@ -140,7 +122,6 @@ class _DialogoMaqueteState extends State<_DialogoMaquete> {
   }
 
   void _abrirSimulador() {
-    _guardarCampos();
     final navegador = Navigator.of(context);
     navegador.pop();
     navegador.push(
@@ -148,12 +129,12 @@ class _DialogoMaqueteState extends State<_DialogoMaquete> {
     );
   }
 
-  Widget _campo(TextEditingController controller, String rotulo, {bool senha = false}) {
+  Widget _campo(TextEditingController controller, String rotulo, {bool numero = false}) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: TextField(
         controller: controller,
-        obscureText: senha,
+        keyboardType: numero ? TextInputType.number : TextInputType.url,
         decoration: InputDecoration(
           labelText: rotulo,
           isDense: true,
@@ -163,90 +144,57 @@ class _DialogoMaqueteState extends State<_DialogoMaquete> {
     );
   }
 
-  Widget _escolhaModo() {
-    return SegmentedButton<ModoConexao>(
-      segments: const [
-        ButtonSegment(value: ModoConexao.internet, icon: Icon(Icons.cloud_outlined), label: Text('Internet')),
-        ButtonSegment(value: ModoConexao.wifiLocal, icon: Icon(Icons.wifi), label: Text('Wi-Fi local')),
-      ],
-      selected: {_casa.modo},
-      onSelectionChanged: _casa.conectada
-          ? null
-          : (escolha) => setState(() {
-                _casa.modo = escolha.first;
-                _casa.ultimoErro = null;
-              }),
-    );
-  }
-
-  List<Widget> _camposInternet() {
-    return [
-      const Text(
-        'O celular e a maquete precisam estar com internet. '
-        'Funciona em qualquer celular, inclusive iPhone.',
-        style: TextStyle(height: 1.4),
-      ),
-      const SizedBox(height: 14),
-      _campo(_codigo, 'Código da maquete'),
-      TextButton.icon(
-        onPressed: () => setState(() => _avancado = !_avancado),
-        icon: Icon(_avancado ? Icons.expand_less : Icons.expand_more),
-        label: const Text('Servidor MQTT'),
-      ),
-      if (_avancado) ...[
-        _campo(_servidor, 'Servidor (broker)'),
-        _campo(_usuarioMqtt, 'Usuário (deixe vazio no servidor de teste)'),
-        _campo(_senhaMqtt, 'Senha', senha: true),
-      ],
-    ];
-  }
-
-  List<Widget> _camposWifiLocal() {
+  List<Widget> _campos() {
     if (!_casa.suportado) {
       return const [
         Text(
-          'Neste endereço, o Wi-Fi local não funciona. Use "Internet" '
+          'Neste endereço, a maquete não funciona. Use o app instalado no celular '
           'ou abra o jogo pela ponte do notebook (um endereço que começa com http://).',
           style: TextStyle(height: 1.4),
         ),
       ];
     }
+    if (_casa.usaPonte) {
+      return const [
+        Text(
+          'O jogo fala com a maquete pelo protocolo ModBus TCP, por meio da ponte do notebook.\n'
+          '1. A ponte precisa estar rodando no notebook.\n'
+          '2. O notebook precisa estar no mesmo Wi-Fi da maquete.\n'
+          '3. Toque em CONECTAR.',
+          style: TextStyle(height: 1.5),
+        ),
+      ];
+    }
     return [
-      Text(
-        _casa.usaPonte
-            ? '1. A ponte precisa estar rodando no notebook.\n'
-                '2. O celular e o notebook precisam estar no Wi-Fi da maquete.\n'
-                '3. Confira o usuário e a senha e toque em CONECTAR.'
-            : '1. Conecte o celular ao Wi-Fi da maquete.\n'
-                '2. Confira o endereço e a senha abaixo.\n'
-                '3. Toque em CONECTAR.',
-        style: const TextStyle(height: 1.5),
+      const Text(
+        'O jogo fala com a maquete pelo protocolo ModBus TCP, pelo Wi-Fi.\n'
+        '1. Conecte o celular ao Wi-Fi da maquete (ESP32_Casa_Inteligente) '
+        'ou ao mesmo Wi-Fi em que ela está.\n'
+        '2. Confira o endereço abaixo e toque em CONECTAR.',
+        style: TextStyle(height: 1.5),
       ),
       const SizedBox(height: 14),
-      // pela ponte, quem sabe o endereço da maquete é o notebook
-      if (!_casa.usaPonte) _campo(_ip, 'Endereço da maquete (IP)'),
-      _campo(_usuario, 'Usuário'),
-      _campo(_senha, 'Senha', senha: true),
+      _campo(_ip, 'Endereço da maquete (IP)'),
+      TextButton.icon(
+        onPressed: () => setState(() => _avancado = !_avancado),
+        icon: Icon(_avancado ? Icons.expand_less : Icons.expand_more),
+        label: const Text('Avançado (ModBus)'),
+      ),
+      if (_avancado) ...[
+        _campo(_porta, 'Porta (padrão 502)', numero: true),
+        _campo(_unidade, 'Unidade (Unit ID, padrão 1)', numero: true),
+      ],
     ];
   }
 
   Widget _resultado() {
     if (_casa.conectada) {
-      final desligada = _casa.modo == ModoConexao.internet && _casa.maqueteOnline != true;
-      return Row(
+      return const Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(desligada ? Icons.info_outline : Icons.check_circle,
-              color: desligada ? const Color(0xFFE65100) : const Color(0xFF43A047)),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              desligada
-                  ? 'Conectado ao servidor, mas a maquete ainda não respondeu. Ela está ligada e com internet? '
-                      '(Os comandos serão enviados mesmo assim.)'
-                  : 'Maquete conectada! Ela vai se mexer quando você acertar as fases.',
-            ),
-          ),
+          Icon(Icons.check_circle, color: Color(0xFF43A047)),
+          SizedBox(width: 8),
+          Expanded(child: Text('Maquete conectada! Ela vai se mexer quando você acertar as fases.')),
         ],
       );
     }
@@ -268,7 +216,7 @@ class _DialogoMaqueteState extends State<_DialogoMaquete> {
     return ListenableBuilder(
       listenable: _casa,
       builder: (context, _) {
-        final internet = _casa.modo == ModoConexao.internet;
+        final simulador = SimuladorService.instance.disponivel;
         return AlertDialog(
           title: const Text('Conectar à maquete'),
           content: SingleChildScrollView(
@@ -276,12 +224,10 @@ class _DialogoMaqueteState extends State<_DialogoMaquete> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _escolhaModo(),
-                const SizedBox(height: 14),
-                ...(internet ? _camposInternet() : _camposWifiLocal()),
+                ..._campos(),
                 const SizedBox(height: 6),
                 _resultado(),
-                if (internet && !_casa.conectada) ...[
+                if (simulador && !_casa.conectada) ...[
                   const SizedBox(height: 12),
                   OutlinedButton.icon(
                     onPressed: _abrirSimulador,
@@ -290,8 +236,8 @@ class _DialogoMaqueteState extends State<_DialogoMaquete> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    'Sem a maquete? Abra o simulador em outro celular ou outra aba do navegador: '
-                    'ele finge ser a maquete e mostra os comandos chegando.',
+                    'Sem a maquete? O simulador finge ser o ESP32 (neste ou em outro celular) '
+                    'e mostra as mensagens ModBus chegando.',
                     style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
                   ),
                 ],
